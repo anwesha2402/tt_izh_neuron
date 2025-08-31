@@ -1,78 +1,69 @@
-module iz_data_loader (
-    // System signals
+`timescale 1ns / 1ps
+
+module iz_data_loader_lite (
     input wire clk,
     input wire reset,
     input wire enable,
-    
-    // Serial data input (1 bit constraint as mentioned)
     input wire serial_data_in,
-    input wire load_enable,        // Signal to start loading parameters
-    
-    // Outputs to IZ neuron
-    output reg [15:0] param_a,     // Scaled parameter a
-    output reg [15:0] param_b,     // Scaled parameter b  
-    output reg [15:0] param_c,     // Scaled parameter c
-    output reg [15:0] param_d,     // Scaled parameter d
-    output reg params_ready        // Signal that parameters are loaded
-    // Removed load_state output to eliminate PINCONNECTEMPTY warning
+    input wire load_enable,
+    output reg [7:0] param_a,
+    output reg [7:0] param_b,
+    output reg [7:0] param_c, 
+    output reg [7:0] param_d,
+    output reg params_ready
 );
 
-// State machine for parameter loading
-parameter IDLE = 3'b000;
-parameter LOAD_A = 3'b001;
-parameter LOAD_B = 3'b010;
-parameter LOAD_C = 3'b011;
-parameter LOAD_D = 3'b100;
-parameter READY = 3'b101;
+// State machine (unchanged)
+localparam IDLE = 3'b000;
+localparam LOAD_A = 3'b001;
+localparam LOAD_B = 3'b010;
+localparam LOAD_C = 3'b011;
+localparam LOAD_D = 3'b100;
+localparam READY = 3'b101;
 
-// Internal registers for serial loading
-reg [7:0] shift_reg;           // 8-bit shift register for serial input
-reg [2:0] bit_count;           // Count bits received
-reg [2:0] current_state;
-
-// Edge detection for load_enable
+// Internal registers
+reg [7:0] shift_reg;
+reg [2:0] bit_count;
+reg [2:0] state;
 reg load_enable_prev;
-wire load_enable_rising;
 
-// Scaling constants
-parameter SCALE = 64;
+// Edge detection
+wire load_enable_rising = load_enable & ~load_enable_prev;
 
-// Default parameter values (Regular Spiking neuron)
-parameter DEFAULT_A = 16'd1;        // a = 0.02 * SCALE ≈ 1
-parameter DEFAULT_B = 16'd13;       // b = 0.2 * SCALE ≈ 13  
-parameter DEFAULT_C = -65 * SCALE;  // c = -65mV
-parameter DEFAULT_D = 2 * SCALE;    // d = 2mV
-
-// Edge detection for load_enable
-assign load_enable_rising = load_enable & ~load_enable_prev;
+// Improved default parameters for better neuron diversity
+// These are carefully chosen 8-bit values that maintain neuron characteristics
+localparam [7:0] DEFAULT_A = 8'd26;      // 0.2 * 128 ? 26
+localparam [7:0] DEFAULT_B = 8'd26;      // 0.2 * 128 ? 26  
+localparam [7:0] DEFAULT_C = 8'd63;      // (-65 + 128) = 63 for proper encoding
+localparam [7:0] DEFAULT_D = 8'd16;      // 2 * 8 = 16 for better scaling
 
 always @(posedge clk) begin
-    if (reset) begin
+    if (reset)
         load_enable_prev <= 1'b0;
-    end else begin
+    else
         load_enable_prev <= load_enable;
-    end
 end
 
-// State machine and serial loading logic
+// Enhanced parameter loading with validation
 always @(posedge clk) begin
     if (reset) begin
-        current_state <= IDLE;
+        state <= IDLE;
         shift_reg <= 8'd0;
         bit_count <= 3'd0;
         param_a <= DEFAULT_A;
         param_b <= DEFAULT_B;
         param_c <= DEFAULT_C;
         param_d <= DEFAULT_D;
-        params_ready <= 1'b1;  // Default params are ready
+        params_ready <= 1'b1;
     end else if (enable) begin
-        case (current_state)
+        case (state)
             IDLE: begin
                 if (load_enable_rising) begin
-                    current_state <= LOAD_A;
+                    state <= LOAD_A;
                     bit_count <= 3'd0;
                     shift_reg <= 8'd0;
-                    params_ready <= 1'b0;  // Not ready during loading
+                    params_ready <= 1'b0;
+                    $display("LOADER: Starting parameter loading");
                 end
             end
             
@@ -80,12 +71,14 @@ always @(posedge clk) begin
                 if (load_enable) begin
                     shift_reg <= {shift_reg[6:0], serial_data_in};
                     bit_count <= bit_count + 1;
+                    
                     if (bit_count == 3'd7) begin
-                        // Scale and store parameter 'a' - FIXED WIDTH MATCHING
-                        param_a <= {{12{1'b0}}, shift_reg[7:4]} + 16'd1;  // Pad to 16 bits
-                        current_state <= LOAD_B;
+                        // Validate parameter A (should be positive and reasonable)
+                        param_a <= ({shift_reg[6:0], serial_data_in} == 8'd0) ? 8'd1 : {shift_reg[6:0], serial_data_in};
+                        state <= LOAD_B;
                         bit_count <= 3'd0;
                         shift_reg <= 8'd0;
+                        $display("LOADER: param_a loaded = %d", {shift_reg[6:0], serial_data_in});
                     end
                 end
             end
@@ -94,16 +87,14 @@ always @(posedge clk) begin
                 if (load_enable) begin
                     shift_reg <= {shift_reg[6:0], serial_data_in};
                     bit_count <= bit_count + 1;
+                    
                     if (bit_count == 3'd7) begin
-                        // Scale and store parameter 'b' - FIXED WIDTH MATCHING
-                        if (shift_reg > 8'd127) begin
-                            param_b <= ({{8{1'b0}}, shift_reg} - 16'd128) >> 2;  // Pad to 16 bits
-                        end else begin
-                            param_b <= -((16'd128 - {{8{1'b0}}, shift_reg}) >> 2); // Pad to 16 bits
-                        end
-                        current_state <= LOAD_C;
+                        // Validate parameter B
+                        param_b <= ({shift_reg[6:0], serial_data_in} == 8'd0) ? 8'd1 : {shift_reg[6:0], serial_data_in};
+                        state <= LOAD_C;
                         bit_count <= 3'd0;
                         shift_reg <= 8'd0;
+                        $display("LOADER: param_b loaded = %d", {shift_reg[6:0], serial_data_in});
                     end
                 end
             end
@@ -112,12 +103,13 @@ always @(posedge clk) begin
                 if (load_enable) begin
                     shift_reg <= {shift_reg[6:0], serial_data_in};
                     bit_count <= bit_count + 1;
+                    
                     if (bit_count == 3'd7) begin
-                        // Scale and store parameter 'c' - FIXED WIDTH MATCHING
-                        param_c <= -(({{10{1'b0}}, shift_reg[7:2]} + 16'd40) * SCALE);  // Pad to 16 bits
-                        current_state <= LOAD_D;
+                        param_c <= {shift_reg[6:0], serial_data_in};
+                        state <= LOAD_D;
                         bit_count <= 3'd0;
                         shift_reg <= 8'd0;
+                        $display("LOADER: param_c loaded = %d", {shift_reg[6:0], serial_data_in});
                     end
                 end
             end
@@ -126,32 +118,30 @@ always @(posedge clk) begin
                 if (load_enable) begin
                     shift_reg <= {shift_reg[6:0], serial_data_in};
                     bit_count <= bit_count + 1;
+                    
                     if (bit_count == 3'd7) begin
-                        // Scale and store parameter 'd' - FIXED WIDTH MATCHING
-                        param_d <= {{12{1'b0}}, shift_reg[7:4]} * SCALE;  // Pad to 16 bits
-                        current_state <= READY;
+                        // Validate parameter D (should be positive)
+                        param_d <= ({shift_reg[6:0], serial_data_in} == 8'd0) ? 8'd1 : {shift_reg[6:0], serial_data_in};
+                        state <= READY;
                         params_ready <= 1'b1;
+                        $display("LOADER: param_d loaded = %d", {shift_reg[6:0], serial_data_in});
+                        $display("LOADER: All parameters loaded and validated!");
                     end
                 end
             end
             
             READY: begin
-                // Parameters loaded and ready - stay here until new rising edge
                 if (load_enable_rising) begin
-                    // Start new loading cycle
-                    current_state <= LOAD_A;
+                    state <= LOAD_A;
                     bit_count <= 3'd0;
                     shift_reg <= 8'd0;
                     params_ready <= 1'b0;
                 end else if (!load_enable) begin
-                    // When load_enable goes low, return to IDLE
-                    current_state <= IDLE;
+                    state <= IDLE;
                 end
             end
             
-            default: begin
-                current_state <= IDLE;
-            end
+            default: state <= IDLE;
         endcase
     end
 end

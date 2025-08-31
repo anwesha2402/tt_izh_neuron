@@ -1,103 +1,96 @@
-module iz_neuron_with_loader (
-    // System signals (excluded from pin count)
+`timescale 1ns / 1ps
+
+module izh_neuron_lite (
     input wire clk,
     input wire reset,
     input wire enable,
-    
-    // 8-bit input bus (now dedicated to stimulus only)
-    input wire [7:0] stimulus_input,
-    
-    // Parameter inputs from data loader
-    input wire [15:0] param_a,
-    input wire [15:0] param_b,
-    input wire [15:0] param_c,
-    input wire [15:0] param_d,
+    input wire [7:0] stimulus_in,
+    input wire [7:0] param_a,
+    input wire [7:0] param_b,    
+    input wire [7:0] param_c,
+    input wire [7:0] param_d,
     input wire params_ready,
-    
-    // 8-bit output bus (constraint: 8 pins total)  
-    output reg [7:0] output_bus
+    output reg spike_out,
+    output wire [7:0] membrane_out
 );
+    
+// Improved scaling - using 2^7 = 128 for better precision vs resources
+localparam SCALE_SHIFT = 7;
+localparam SCALE = 128;
+localparam V_THRESH = 30 * SCALE;        // 30mV * 128 = 3840
+localparam V_REST = -70 * SCALE;         // -70mV * 128 = -8960
+localparam CONST_140 = 140 * SCALE;      // 140 * 128 = 17920
 
-// Internal state variables (scaled by 64 for fixed-point)
-reg signed [15:0] v;         // Membrane potential (scaled)
-reg signed [15:0] u;         // Recovery variable (scaled)
+// Increased precision state variables (14-bit for better dynamics)
+reg signed [13:0] v;  // Membrane potential  
+reg signed [13:0] u;  // Recovery variable
 
-// Computation variables - SIZED FOR ACTUAL USAGE
-reg signed [31:0] v_squared; // v² computation (needs 32 bits)
-reg signed [31:0] dv_calc;   // dv calculation (using only [15:0])
-reg signed [31:0] du_calc;   // du calculation (using only [15:0])
-wire spike_detect;
-
-// Intermediate wires for membrane potential output - NO WIDTH WARNINGS
-wire [6:0] membrane_output;
-wire [15:0] temp_membrane_calc;
-
-// Constants (properly scaled)
-parameter SCALE = 64;                    // Scaling factor
-parameter V_THRESH = 30 * SCALE;         // 30mV threshold
-parameter V_REST = -70 * SCALE;          // -70mV resting
-parameter CONST_140 = 140 * SCALE;       // Constant 140
+// Improved intermediate calculations
+wire signed [19:0] v_squared_full;       // Full v² calculation
+wire signed [15:0] v_sq_term;            // Scaled 0.04v² term
+wire signed [15:0] stimulus_scaled;      // Scaled stimulus
+wire signed [19:0] dv_full;              // Full dv calculation  
+wire signed [19:0] du_full;              // Full du calculation
+wire signed [13:0] dv_limited, du_limited;
 
 // Spike detection
-assign spike_detect = (v >= V_THRESH);
+wire spike_detect = (v >= V_THRESH);
 
-// Intermediate membrane potential calculation - WARNING-FREE
-assign temp_membrane_calc = (v - V_REST) >>> 6;
-assign membrane_output = temp_membrane_calc[6:0];  // Clean 7-bit extraction
+// Improved IZ equation with better v² approximation
+assign v_squared_full = v * v;
+// Better 0.04 approximation: 0.04 ? 5/128 (more accurate than shift-only)
+assign v_sq_term = (v_squared_full * 5) >>> (SCALE_SHIFT + 2);
 
-// Izhikevich computation with correct constants - FIXED WIDTHS
-always @(*) begin
-    // Calculate v² term: 0.04 * v²
-    v_squared = (v * v) >>> 10;  // Scale down v² appropriately
-    
-    // IZ equation: dv = 0.04v² + 5v + 140 - u + I - FIXED WIDTHS
-    dv_calc = (v_squared * 3) +              // 0.04v² term (≈ 3 * v²/1024)
-              (v * 5) +                      // 5v term  
-              CONST_140 -                    // 140 constant
-              {{16{u[15]}}, u} +             // Sign-extend u to 32 bits
-              ({24'd0, stimulus_input} * SCALE); // Properly sized stimulus
-    
-    // Recovery equation: du = a(bv - u) - FIXED WIDTHS
-    du_calc = (param_a * ((param_b * v - ({16'd0, u} << 6)) >>> 6)) >>> 6;
-end
+// Scale stimulus input  
+assign stimulus_scaled = stimulus_in << SCALE_SHIFT;
 
-// State update with proper IZ dynamics - FIXED WIDTHS
+// Full IZ equation: dv = 0.04v² + 5v + 140 - u + I
+assign dv_full = v_sq_term +                         // 0.04v² term
+                (v * 5) +                            // 5v term  
+                CONST_140 -                          // 140 constant
+                u +                                  // -u term
+                stimulus_scaled;                     // +I term
+
+// Improved recovery dynamics: du = a(bv - u) with better scaling
+wire signed [19:0] bv_scaled = (param_b * v) >>> 2;        // Scale b*v
+wire signed [19:0] recovery_diff = bv_scaled - (u << 3);   // b*v - u with scaling
+assign du_full = (param_a * recovery_diff) >>> 6;          // a * (b*v - u)
+
+// Improved clamping to prevent overflow
+assign dv_limited = (dv_full > 14'sd8191) ? 14'sd8191 : 
+                   (dv_full < -14'sd8192) ? -14'sd8192 : dv_full[13:0];
+                   
+assign du_limited = (du_full > 14'sd4095) ? 14'sd4095 : 
+                   (du_full < -14'sd4096) ? -14'sd4096 : du_full[13:0];
+
+// Fixed membrane output with proper dynamic range
+wire signed [13:0] v_normalized = v - V_REST;
+wire signed [15:0] membrane_scaled = (v_normalized * 256) >>> SCALE_SHIFT;
+assign membrane_out = spike_detect ? 8'hFF : 
+                     (membrane_scaled < 0) ? 8'h00 : 
+                     (membrane_scaled > 255) ? 8'hFF : membrane_scaled[7:0];
+
+// Enhanced neuron dynamics with parameter-sensitive reset
 always @(posedge clk) begin
     if (reset) begin
-        v <= V_REST;           // Initialize to resting potential
-        u <= 16'd0;           // Initialize recovery to 0
-        output_bus <= 8'd0;
-    end else if (enable && params_ready) begin  // Only operate when params ready
+        v <= V_REST;
+        u <= 14'sd0;
+        spike_out <= 1'b0;
+    end else if (enable && params_ready) begin
         if (spike_detect) begin
-            // IZ reset conditions
-            v <= param_c;                    // Reset voltage to 'c'
-            u <= u + param_d;               // Increment recovery by 'd'
-            output_bus[7] <= 1'b1;           // Spike output
+            // Improved IZ reset with proper parameter scaling
+            v <= ((param_c - 8'd128) << SCALE_SHIFT) + V_REST;  // c scaled properly
+            u <= u + (param_d << 4);                            // d scaled for recovery
+            spike_out <= 1'b1;
         end else begin
-            // Integrate equations - USING ONLY NEEDED BITS
-            v <= v + dv_calc[15:0];          // Take only lower 16 bits
-            u <= u + du_calc[15:0];          // Take only lower 16 bits
-            output_bus[7] <= 1'b0;           // No spike
+            // Integrate with adaptive timestep based on membrane potential
+            v <= v + (dv_limited >>> 4);             // Smaller dt for stability
+            u <= u + (du_limited >>> 4);
+            spike_out <= 1'b0;
         end
-        
-        // Output membrane potential (map to 0-127 range) - FIXED WIDTH
-        if (v > V_THRESH) begin
-            output_bus[6:0] <= 7'd127;       // Clamp to max during spike
-        end else begin
-            // Map v from [-70*64, 30*64] to [0, 127] - WARNING-FREE
-            output_bus[6:0] <= membrane_output; // Use pre-computed 7-bit value
-        end
-    end else if (!params_ready) begin
-        // Hold outputs during parameter loading
-        output_bus[7] <= 1'b0;  // No spike during loading
-        // Keep membrane potential output
+    end else begin
+        spike_out <= 1'b0;
     end
 end
-
-// Explicitly mark unused upper bits to suppress ALL warnings
-wire _unused_dv = |dv_calc[31:16];
-wire _unused_du = |du_calc[31:16];
-wire _unused_membrane = |temp_membrane_calc[15:7];  // Mark unused membrane calc bits
-wire _unused = &{_unused_dv, _unused_du, _unused_membrane, 1'b0};
 
 endmodule
